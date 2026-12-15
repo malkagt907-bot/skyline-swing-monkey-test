@@ -1,0 +1,689 @@
+# NOTES — decisions, tuning log, known issues
+
+## Decisions
+- **Three.js r170 from jsDelivr via import map.** No bundler. Needs internet on the headset (CDN). If offline play is wanted later, vendor `three` into `lib/`.
+- **Shared hand objects** (`rig.js → createHand`) are filled by either `xr.js` (Quest) or `debug/desktopMode.js` (keyboard/mouse). Game code never checks which input is active.
+- **Hand position is rig-local** (controllers are children of `rigGroup`), so hand velocity relative to the rig = d(gripPos)/dt directly.
+- **Hand velocity tracker is updated once per rendered frame**, not per physics substep (input is sampled per frame; per-substep sampling would read zero motion on extra substeps). Physics substeps read the smoothed value.
+- **Collision world** = AABBs + ground plane at y=0, in a 2D (XZ) spatial grid, 8 m cells. Raycast walks cells with 2D DDA. Ready for webs (M3) and city (M4).
+- **Fixed step 120 Hz**, max 6 substeps per frame; backlog dropped if exceeded (no spiral of death).
+- **Rendering:** all arena boxes = 1 InstancedMesh (1 draw call); fake AO baked into vertex colors; no shadows, no post; fog matches sky horizon.
+- **Perf HUD** lives on the left controller in VR (toggle with Y), DOM overlay on desktop (H). Redraws 4×/s.
+- Server honours `PORT` env var (default 8080).
+
+- **Movement map** (user request): just floor + two tall buildings (12×45×70 m) facing each other across a 22 m street. Floor = Gorilla hand-push, buildings = web-swing. Dark floor bands + pillars on the buildings are speed references (one draw call).
+- **Gorilla model:** a touching hand "plants" at its contact point; the rig is moved so the real hand stays on that point (push down → go up, sweep back → go forward). While planted, velocity = −hand velocity × pushMultiplier, kept on release. Hands only push, never pull (lifting off releases). Planted hands *overwrite* velocity (like Gorilla Tag), so grabbing a wall mid-swing stops you there.
+- **Glitch guard:** a hand appearing deeper than `maxHandDepth` inside geometry is ignored (found by test: a 3 m tracking jump into the floor used to launch you 3.9 m up).
+- **One physics step for game + tests:** `physics/step.js` (runFrame/physicsStep). Tests in `tests/movement.test.js` script real arm strokes at 72 fps.
+- **Web = rope** (slack when closer). Reel shortens + accelerates toward the anchor. `swingAssist` adds a little push along the swing so it doesn't die out.
+- **Swing-height assist** (`swingMinHeight`): if the bottom of the arc would hit the floor, the rope auto-shortens (`autoShortenSpeed`) so the low point stays 3 m up. Without it, webbing from the street just dragged you along the ground.
+- **Wall pivot assist** (`wallPivotAssist` 0.85): webs that hit a vertical wall use a pivot moved out from the wall toward you; the web is still drawn to the wall point. Without it every swing on side walls ended hanging against the wall at speed 0 (measured live). Set 0 for pure physics.
+- Floor friction is off while a taut web pulls you.
+- Desktop debug: J = jump stroke, K = run stroke (scripted arm motions), console API `game.desktop.look(yawDeg, pitchDeg) / trigger(i, on) / grip(i, on)` because pointer lock is unavailable in some embedded browsers.
+
+## Tuning log
+- M1: ambientIntensity 1.1 → 1.6 (box faces facing away from sunset looked muddy).
+- M2/3 starting values (untested on headset): pushMultiplier 1.25, maxPushSpeed 8.5, swingAssist 3, reelSpeed 9, reelAcceleration 16, wallPivotAssist 0.85, swingMinHeight 3.
+- Desktop measurements: jump stroke (0.5 m push in 0.12 s) → 1.43 m hop; run stroke → 4.9 m/s; 3-web chain → 15 then 22.5 m/s, stayed mid-street.
+
+## Known issues / to verify on headset
+- Feel of everything is unverified on a headset: weight, jump height, swing speed, nausea.
+- Swing at 20+ m/s with no vignette yet (vignette is Milestone 5) — watch for discomfort.
+- Perf HUD panel angle on the wrist is a guess (`perfHud.js`: position/rotation.x).
+- Controller models load from the WebXR input-profiles CDN; first entry may take a second.
+
+## Hosting (2026-12-08)
+- Live at https://malkagt907-bot.github.io/skyline-swing/ (GitHub Pages, main branch, root). User plays on Quest with no cable.
+- To update: commit + git push; Pages rebuilds in about 1 min. gh CLI is at C:\Program Files\GitHub CLI\gh.exe.
+
+
+## Gorilla body height (2026-12-08, from first headset playtest)
+- Feedback: "it counted my real height so I needed to crouch", hard to reach floor, push too weak. User wants hands = legs, real room-walking may stay.
+- Fix: VR tracking space is lowered so eyes sit at `playerEyeHeight` (0.95 m); measured at VR start and on A. Physics unchanged: rig stays on the virtual floor (GT-style: no hands = you just stay up). Hand spheres now drawn in world space.
+- Tuning: pushMultiplier 1.25 → 1.5, maxPushSpeed 8.5 → 10.
+
+## Compared with Gorilla Tag's real code (2026-12-08)
+Source: Another-Axiom/GorillaLocomotion Player.cs (MIT, the GT locomotion). Same core as ours:
+hand sticks where it touches, body moves 1:1 opposite to the hand (averaged for two hands),
+velocity while touching = recent movement × multiplier with a cap, let go = keep momentum, head collider vs walls.
+Their numbers: jumpMultiplier ~1.1, maxJumpSpeed ~6.5 m/s (template defaults; code leaves them to the prefab), unStickDistance 1.0, maxArmLength 1.5, slide 0.03.
+We keep pushMultiplier 1.5 / maxPushSpeed 10 (user found push weak). Added to match GT:
+- pushMinSpeed 0.4 (GT velocityLimit): slow hand motion while touching = hold still.
+- Hand sphere drawn at the contact point (GT hand follower), not sunk into the surface.
+- tapCooldown 0.12 s so haptics don't buzz while scraping.
+
+## Real Gorilla Tag port (2026-12-08)
+User: "shorter body, stick to walls like GT, really the same as GT".
+- New src/physics/gorilla.js = port of GorillaLocomotion Player.cs (MIT): per rendered frame, sphere-sweep each
+  hand from last anchor → controller (+2·g·dt² down so floor contact holds), body moves (anchor − target)
+  (avg for two hands), head sweep, final sweep, velocity = avg body velocity over N frames × pushMultiplier
+  (if > pushMinSpeed, capped), unStickDistance 1.0, maxArmLength 1.5, slip 0.03, precision 0.995.
+- collision.sphereCast (box expanded by r). A sweep starting inside geometry is ignored (glitch / hands under floor).
+- Old applyHands (per physics step, overlap-based) removed. Body physics (gravity, feet/head) unchanged, fixed step.
+- Deviation from GT, `catchSurfaces: true`: the first-touch pop-out isn't counted as speed, and grabbing a WALL
+  clears the speed history so you catch on instead of sliding/bumping off. Floors keep momentum (GT running).
+- playerEyeHeight 0.95 → 0.75; desktopEyeHeight 1.6 → 0.75; handRadius 0.065 → 0.05.
+- Desktop check: J jump peak 2.14 m, K run hits the 10 m/s cap. Tests: 26 (added wall climb + wall hang).
+
+## Climbing + grip-hold + hand-based height (2026-12-09)
+Playtest 2: "really good". Asked for GT wall climbing, Spider-Man wall grip on the Grip button, shorter body
+where relaxed hands hold you up.
+- **surfaceStick 0.03**: a touching hand stays on until it moves 3 cm off the surface (VR has no real wall,
+  hands drift back). A sticky-only hand never PULLS you toward the surface (pull component removed).
+- **wallPushOffSpeed 1.5**: on walls, push-away speed under this is ignored → gently pressing in no longer
+  slowly drifts you off the wall (this is what broke multi-stroke climbing). Hard shove = wall jump still works.
+- **Wall catch** now only drops falling + toward/away-from-wall speed; upward speed kept (climb flings).
+- **gripHold / gripReach 0.08**: Grip on a hand with no web = grab. Grabbed hand is locked in place
+  (push AND pull), full velocity stop on grab, can grab surfaces up to 8 cm away. Grip with a web = reel (unchanged).
+- **Height**: game eye = real eye × bodyHeightRatio (0.46). On A / VR start, if both hands hang below
+  60% of eye height, uses real hand height + handsIntoFloor (0.05) instead → relaxed hands rest just into the
+  floor and hold the body up, like GT. Works for any player height (kids too).
+- Tests: climbing alternating strokes (~1 m per stroke), grip hold/pull-in/release, grip reach, web grip = reel,
+  wall jump. 31 passing.
+
+## Shorter body + less sticky walls (2026-12-09, playtest 3)
+- "Shorter body": bodyHeightRatio 0.46→0.39, handsIntoFloor 0.05→0.15, playerEyeHeight/desktopEyeHeight 0.75→0.62.
+  (1.6 m eye → ~0.62–0.67 m in game.)
+- "Less stick, wall-run like Lucio, climb without sticking": surfaceStick 0.03→0.01, wallPushOffSpeed 1.5→0.8.
+  Grip-hold is the way to really stick now. Added wall-run test. 32 passing.
+
+## GT research pass (2026-12-09)
+Re-read GorillaLocomotion Player.cs + Surface.cs (github.com/Another-Axiom/GorillaLocomotion). Inspector values
+(velocityLimit, maxJumpSpeed, jumpMultiplier, history size) are NOT in the repo (prefab only).
+Fixed to match GT exactly:
+- Slip: first sweep always 0.001 (handSlipOneHand); final sweep 0.03 only while BOTH hands touch, else 0.001.
+  (We used 0.03 everywhere → hands slid on surfaces more than GT.)
+- Final sweep hit also counts as touching (GT sets handColliding there too).
+- Unstick: needs >unStickDistance AND a clear line head→hand (no unsticking through walls); uses arm-clamped hand.
+- pushMinSpeed 0.4 → 0.3 (common GT velocityLimit).
+Kept on purpose (checked each by turning it off): catchSurfaces (off → slapping a wall while falling throws you
+~2 m off and you fall ~6 m), surfaceStick 0.01 + wallPushOffSpeed 0.8 (off → multi-stroke climb and wall-run fail
+with gentle VR hands). pushMultiplier 1.5 / maxPushSpeed 10 kept (user chose stronger than GT's 1.1 / 6.5).
+34 tests passing.
+
+## Body height bug fix (2026-12-10, playtest 4)
+User: "it's counting the legs, can't reach the ground without crouching". Sent photos: wants torso-only body
+(relaxed hands = floor). Cause: height was measured ONCE at the first frame the head passed 0.8 m after
+ENTER VR (often while still bending / putting the headset on) → measured short → too tall when standing.
+Fix: standEye = highest head height seen (A resets it); bodyLower = standEye × (1 − bodyHeightRatio) updates
+whenever standEye grows. Dropped the hand-based measurement + handsIntoFloor. bodyHeightRatio 0.40
+(photo: relaxed fists at ~54% of eye height → 0.46 = just touching; 0.40 = hands ~6% of eye height into floor).
+HUD (left wrist) now shows "eye X m" = your game eye height.
+
+## Movement approved (2026-12-10)
+User: Gorilla Tag movement is good (will upgrade later). Next: user finishes a player model, we connect it, then Spider-Man web movement.
+
+## 2026-12-10 — Web pull by hand (BattleGlide style), Grip-reel removed
+- Research: public info on BattleGlide is thin (one review: trigger fires a web at a building; then you either
+  "hold on and swing" or "pull on it" to launch forward). No official control docs found.
+- User asked: no Grip-reel. Instead **yank the web hand back** to pull yourself in.
+- `applyWebPull` (web.js), run once per frame in step.js: hand speed away from the anchor (relative to body)
+  above `webPullMinSpeed` (1.2) raises body speed toward the anchor to yank × `webPullMultiplier` (3.5),
+  capped `webPullMaxSpeed` (24). Raise, not add → holding a yank can't run away. Rope takes up the slack.
+- Grip now always = hold walls (also with a web). Old reel kept behind `gripReel: false`.
+- Haptics: buzz while pulling, stronger for harder yanks. Desktop: Shift+G = yank hands back.
+- Tests: 40 passing (pull launches, harder = faster + cap, slow arm drift / hand forward / no web = no pull,
+  release keeps momentum, grip+web doesn't reel).
+
+## 2026-12-10 — Swing makes sense (feedback: "hard to swing, pull has delay, doesn't push the way of the swing")
+- Probe: `node tests/swingSim.mjs` prints typical swings (speed, lowest point, best release). Found:
+  swings slow/floaty (~2.7 s to release point), yank mid-swing made it SLOWER (pulled straight at the
+  anchor), fast run → web lost speed when the rope snapped tight (outward speed was just deleted).
+- Fixes (all config.js): `swingGravityScale` 1.8 (heavier gravity only while on a taut web),
+  `ropeCatchKeep` 0.8 (rope snap turns fall/run speed into swing speed: ts → sqrt(ts² + (k·lost)²),
+  no energy gain in normal swings), pull direction bent toward the swing (`webPullSwingBlend` 0.6),
+  pull is now ADDITIVE per yank (speed at yank start + yank × 3.0, add capped `webPullMaxSpeed` 16),
+  pull uses the newest hand sample (no smoothing delay), min yank 1.0 m/s,
+  release pop on the upswing (`releaseBoost` 1.5 along motion, `releaseUpBoost` 1.5 up).
+- Result (probe): ~20% quicker swings, mid-swing yank +4–5 m/s, fast run keeps its speed. 45 tests pass.
+- Public Spider-Man info is thin: pendulum base + "custom hero states"/player control over pure physics.
+
+## 2026-12-10 — Playtest video fixes ("too fast, still not good")
+- Watched the user's Quest video (frames via ffmpeg). Seen: webbing low on a wall from the floor yanked
+  the player (speed 2 → 11 m/s), speeds 21–28 m/s in the 22 m street, slamming into walls.
+- Probe `node tests/streetSim.mjs` reproduces it in the real arena. Causes + fixes:
+  1. Swing-height assist shortened a low web from 19 m to 3 m at 12 m/s → violent reel. Now webs lower than
+     `swingHighAnchor` (15 m) shorten at most `swingMaxShorten` (10%); high webs still lift you off the floor.
+  2. Relaxed arm motion counted as yanks (each added ~5 m/s). Now `webPullMinSpeed` 1.8, `webPullCooldown`
+     0.4 s between yanks, pulls never exceed `webPullSpeedCap` 15, add per yank ≤ 7 (×2.2).
+     Note: with a web high above, yank DOWN along the rope (pure backward barely counts).
+  3. Calmer numbers: maxSpeed 20 (soft), swingGravityScale 1.4, swingAssist 1.5, ropeCatchKeep 0.6,
+     release pops 1.0/1.0, autoShortenSpeed 11.
+- Result: street swings top out ~14–17 m/s (was 21–28), low web from floor ≤ 4 m/s. 48 tests pass.
+
+## 2026-12-10 — Copy BattleGlide web movement (from the user's BattleGlide video)
+- Studied the video frame by frame (ffmpeg contact sheets). What BattleGlide does:
+  webs always go HIGH up a building ahead (red/blue reticle per hand); holding the web is a
+  "pull-swing": you arc forward AND rise toward the anchor, rope stays tight, release near the top
+  and fly over; opening move = both webs high + both hands pulled down → zip up the building;
+  moderate speed (~a building width per 1.5–2 s), you stay high above the street.
+- Ours was a pure long low pendulum → felt wrong. Added (web.js applyWeb, all in config.js):
+  `webHoldReel` 5 m/s (rope shortens by itself while held, stops `webHoldReelStop` 5 m from the anchor,
+  only when the anchor is ≥ `webHoldReelMinAbove` 8 m above your chest so low webs never drag you),
+  `webTakeUpSlack` (rope never goes slack), optional `webTension` (0 = off).
+  `webPullMinSpeed` 2.1 (relaxed arm swinging no longer counts).
+- Probe results: mid-air swing rises 20 → 40 m while moving forward at 11–18 m/s; floor → high web
+  lifts to 19 m; double yank zips to 32 m; low webs still ≤ 7 m/s. 50 tests pass
+  (basic rope tests run with the BattleGlide extras off: `ROPE` config in movement.test.js).
+- Not copied yet (visual only): thick pink rope with a hanging tail, smoke puff on fire, wind streaks.
+
+## 2026-12-10 — Swing-chain pass ("still not perfect")
+- Test street was only 70 m (2–3 swings). Now ~430 m (`arenaLayout.js`: first pair unchanged, then
+  blocks 28–52 m long, 24–62 m tall, 12 m cross streets). Floor 960 m.
+- New bot probe `node tests/chainSim.mjs`: swings down the street like a player (alternate hands,
+  web the far side when near a wall, release when the upswing slows) and reports distance, speed,
+  height, peak g (jerk), floor/wall time. Found + fixed:
+  1. Webs hitting the FRONT face of the next building: wall pivot assist moved the pivot back toward
+     you along the wall line → swung straight into the building (79 g crash). Now when moving
+     (> `pivotTravelMinSpeed` 3 m/s) the pivot is moved only SIDEWAYS over your travel line.
+  2. Hands brushing a wall at swing speed = Gorilla "hand on surface stops you" → dead stop (100 g).
+     Now above `handGhostSpeed` 9 m/s hands brush past (body still slides along walls; Grip grabs).
+  3. Release pop (instant +1.4 m/s) = 10 g kick each release → off (`releaseBoost`/`releaseUpBoost` 0).
+  4. Speed pinned at the 20 m/s limit → maxSpeed 16, swingAssist 0, swingGravityScale 1.2, webHoldReel 6.
+- Result: every bot run ~16 m/s average, stays 7–30 m up, 0 floor/wall time, peak ≤ 5.6 g. 52 tests pass.
+
+## 2026-12-10 (night) — Video 3 vs BattleGlide: swing height + smooth rope
+Frame-by-frame compare (1 fps + 2 fps contact sheets of both videos):
+- BattleGlide: you are at rooftop height most of the time, looking DOWN on the street; webs go
+  steeply up to high on buildings / roof edges; long ropes, big forward arcs; release on the upswing.
+- Ours (video 3): the whole run is 1–6 m above the street, looking UP at walls; webs stick at eye
+  height (you aim fairly straight ahead); ends hanging against a wall at a close anchor.
+The bot reproduced it once given a real player's aim (`aimUp 0.35`, from the floor): 28 m in 14 s,
+glued to the floor. (The old bot only passed because it aimed steeply and started 20 m up.)
+Fixes:
+1. `liftWebAnchor` + `webAnchorAbove 14`: a web on a building SIDE slides up the wall to ≥ 14 m above
+   your eyes (capped 0.3 m under the roof). Roof hits unchanged. Main fix: big swings at roof height.
+2. Hold-reel only while moving > `webHoldReelMinSpeed` 6 m/s and shrinks the rope at its own speed
+   (no more being dragged up to hang on the wall).
+3. Rope moving you now moves your VELOCITY too (position-only correction made you "fall while held"
+   → floor bounces of 20–40 g). Real gentle pull instead: `webTension 4` m/s² (high webs only).
+4. Soft rope catch: `ropeCatchDecel 40` m/s² (~4 g) shared by catch + carry, `ropeStretch 1.5`,
+   `ropeStretchReturn 4`. Catch bonus (ropeCatchKeep) counted over the whole soft catch (`web.caught`).
+5. Front-face webs: pivot slides along the face toward you; side walls: pivot uses the wall direction,
+   not your drift (drifting into the far wall = 116 g crash before).
+6. Slack take-up never tighter than webHoldReelStop (no whip round a near anchor).
+7. maxSpeed 16 → 14 (avg swing speed back to ~16), webPullSpeedCap 15 → 18 (yank still helps mid-swing).
+Bot: yanks when slow, releases on the upswing (~30° up, like the BG video), tracks avg height and real
+wall contact (`rig.wallHit`), tags every >7 g bump with its cause. Result: from the floor with flat aim
+220–235 m in 14 s, average height 13–30 m (peaks at roofs), peak ≤ 5.1 g; 40 random play styles: no
+rope jolts, no wall slams (only landings). 57 tests.
+
+## 2026-12-11 — "more gravity, a bit faster, pull must be smooth (no instant/sharp push)"
+- Hand-pull (yank) is no longer a one-frame velocity set (~48 g kick). Its speed is added along an
+  S-curve over `webPullTime 0.25` s (soft start/finish, rate capped at the S-curve peak ≈ 4 g); it
+  builds up while the arm is still yanking. While it eases in: the rope's reel carry pauses in the
+  air (not on the floor), the rope catch is half as hard. A yank on a web above you never pulls DOWN.
+- Gravity: new `fallGravityScale 1.6` (in the air, not on a web, going down); `swingGravityScale` 1.2 → 1.4.
+- Faster: maxSpeed 14 → 16, webPullSpeedCap → 20. To keep the height with heavier gravity:
+  webAnchorAbove 14 → 16, webHoldReel 6 → 8, swingHighAnchor 15 → 12 (lifted webs ≈ 14.8 m counted as
+  "low" → swing went through the street).
+- Bot (yanks now counted in the g figure): ~18 m/s average (was 16), 16–31 m average height, peak ≈ 5.3 g
+  everywhere including yanks; 40 random styles: no rope jolts / wall slams. 59 tests.
+
+## 2026-12-11 (2) — playtest: "still bad". Web control, natural swing, pull with the swing (3 new BattleGlide videos)
+Watched the BattleGlide videos frame by frame: the web sticks exactly where the controller points (red/blue
+dot), holding a web is a plain pendulum (nothing pulls you by itself), and the speed comes from PULLING the
+web hand back, which flies you toward the spot you webbed (video 1: up the wall; video 3: along the street).
+- WEB CONTROL: no more lifting the anchor up the wall (`webAnchorAbove 0`); aim assist 6° → 2.5°. The web
+  goes where you point. (liftWebAnchor still exists, off.)
+- NATURAL SWING: hidden pulls removed: `webTension 0`, `webHoldReel 0` (they added ~250 J/kg of push the
+  player never asked for = the "sharp push"). New test: holding without pulling never adds energy.
+  `swingMinHeight 3 → 5` (keeps the low point of a swing off the street). `wallPivotAssist 1` (pivot over
+  your path, so a swing carries you down the street, not across it into a wall).
+- PULL: rewritten. Continuous, follows the arm: speed toward the web = (speed at pull start +
+  (hand-back speed − 1.0) × 5), capped +12, added at most 35 m/s² (~3.5 g); keeps arriving for 0.3 s after
+  a short sharp pull (`webPullFollow`). Straight toward the web (`webPullSwingBlend 0`). No cooldown, no
+  S-curve, smoothed hand velocity (no single-frame spikes).
+- Bot: pulls every swing (like players), looks up for a target if none, steers on predicted drift.
+  Results: street chain avg height 24–28 m, ~18 m/s, peak ≤ 4.4 g. 80 random styles: 1 rope bump (was 21).
+- 60 tests.
+
+## 2026-12-11 (3) — playtest: "pull NOT WORKING AT ALL" (standing in the street, web the wall, pull = nothing)
+Cause (reproduced in tests/groundPull.probe.mjs): standing still, the swing pivot had been moved
+straight above you (wallPivotAssist), so a pull only lifted you a bit and you hung there. And the pull
+counted only the hand speed exactly along the rope: a natural pull (back + down) with a high web read ~1 m/s.
+- Zip: slower than `webZipMaxSpeed 6`, a pull snaps the pivot back to where the web really sticks → you fly
+  to the wall. Hand pull within ~65° of "away from the web" (`webPullAngleCos 0.4`) counts at ~full arm speed.
+- Zip landing: speed INTO the web's wall is braked smoothly (`webArriveDecel 20`, stop `webArriveDist 0.5`),
+  sliding up/along it is kept. Was 54–73 g slam → ≤ 6 g.
+- Hands slide past walls while carried by a tight web faster than `webHandGhostSpeed 2.5` (they used to catch
+  the wall and stop you dead = the "glitch" stop at the wall).
+- webPullAccel 35 → 40.
+- Tests: 3 zip tests; random-styles test now starts already swinging (zips from the street are their own
+  tests); street chain test checks rope jolts (floor landings allowed). 63 tests.
+
+## 2026-12-11 (4) — "nothing changed" on the headset = old cached files
+The live site had the new code (checked), but GitHub Pages lets browsers cache files 10 min (the Quest
+browser sometimes longer). Added `sw.js` (service worker, network-first with cache:'no-store' for every
+game file; cache only offline) + one reload the first time it installs. Version number `src/version.js`
+(BUILD) is shown on the wrist HUD first line ("FPS 90   v13") and the start page. Bump BUILD every publish.
+
+## 2026-12-11 (5) — "nothing changed" again → every release gets new file addresses
+`node tools/stamp.mjs vN` (run before EVERY publish): writes BUILD into src/version.js and rewrites the
+index.html import map so every game file loads as file.js?v=vN, plus main.js?v=vN. A new version = new
+addresses, so the Quest can't reuse old cached modules. Open the game with ?v=N to also skip a cached page.
+v14. Tried pull ×6 / +14 m/s: swing bot hit walls → kept ×5 / +14.
+
+## 2026-12-11 (6) — Movement engineering pass (v15): analysis, root causes, fixes
+**Reference analysis (all videos re-watched; BattleGlide clips at 1–8 fps contact sheets):**
+- BattleGlide (12-10 clip + VIDEO 1/2/3): webs stick exactly where the hand points; a pull up a wall
+  is a smooth, steady climb (no kick) that ends AT the web spot, popping only a little over a ledge;
+  swings are long pendulums, speed visibly steady through the bottom; hanging still = gentle sway;
+  two webs are used together; no camera shake, view moves evenly every frame.
+- Our 12-10 / 12-11 recordings: grey test arena + street; low webs on walls while standing (pull did
+  nothing, pre-v13); "video 1 bug" = hanging near a wall, hands snagging, sliding down (hand ghosting, v13).
+**Bugs found (reproduced in tests/scenarios.mjs, root cause, fix):**
+1. Zip overshoot: a pull shot you 2.8 m PAST the web spot, then the 1.5 m rope yanked you back (12 g).
+   Cause: zip arrival only braked speed into the wall, not along the rope. Fix: closing speed is limited
+   so you coast at most `webZipOvershoot` (2 m) past the spot (`zipArriveSpeed`). Now 4 g, 1.3 m past.
+2. Rope over-stretch snap: the soft catch (`ropeCatchDecel`) also capped the force that holds you on a
+   swing circle, so fast swings on short ropes stretched the web to its end and the code then moved
+   your POSITION without your speed (a hidden snap — a camera jump). Fix: the rope always gives what a
+   pendulum needs (v²/L + gravity along it); the soft limit is for the catch only, and the catch is
+   progressive (stiffer as it stretches) so it always stops you inside `ropeStretch`.
+3. Assists tightening the circle: auto-shorten, take-up-slack and the hand-pull shortened the rope with
+   no limit, so flying fast past the anchor whipped you round a tiny circle (up to 9 g). Fix: they never
+   shorten below the length that holds+turns you at `ropeTurnMaxDecel` (60 m/s², ~6 g); auto-shorten
+   pauses while a catch has used half the stretch (shortening then only adds stretch).
+4. Pull + swing stacking: a yank during a fast taut swing added its 4 g on top of the rope's 4 g. Fix:
+   one web pulls at most `ropeMaxTension` (55 m/s²) in total; the yank gets what's left (≥ 1/4).
+5. Two webs = double swing gravity (extra gravity added once per taut web). Fix: once per step.
+6. JUDDER: 120 Hz physics in 72 Hz frames runs 1 or 2 steps per frame, so at speed the view moved
+   17 cm, 33 cm, 17 cm… every frame (60% uneven). Fix: the body is DRAWN at `sim.renderPos` (position
+   minus velocity × the not-yet-simulated part of a step, ≤ 8 ms) → 0% uneven. Physics unchanged.
+7. Test measurement aliasing: per-frame g readings flickered ±40% for the same reason; bot + scenarios
+   now measure over 3 frames (= exactly 5 steps). Landings stay labelled as landings in that window.
+**Checked, fine:** raycast keeps the nearest hit (webs can't stick through buildings); release never
+changes velocity; frame-rate independence (72/90/120/stutter end within 0.13 m); no NaN; no tunnelling
+at 32 m/s; physics ≈ 0.003–0.03 ms/frame in the browser.
+**Known / left as is:** hitting a wall at 17–21 m/s is a dead stop (a collision, not a rope jolt);
+landing on the street at speed brakes hard (groundFriction); the rope passes through building corners
+(no wrapping); hanging still sways ~0.8 m for a long time (very light damping, like a real pendulum).
+Swing height in the 40-style bot: 19.2 → 18.0 m average (trade for no hidden snaps).
+**Tests:** tests/scenarios.mjs (report: `node tests/scenarios.mjs`) + tests/scenarios.test.js. 86 passing.
+
+## 2026-12-12 — Web rebuild (v16): "STOP PATCHING, rebuild the web; pull must work"
+**Why pulling failed on the headset (root causes, reproduced):**
+1. Gorilla hands cancelled it. A touching hand SETS your velocity every frame (Gorilla rule). With the
+   short body your hands rest on the floor, so standing in the street every pull was wiped each frame:
+   0 m closer (tests/old probes held the hands in the air, so they passed). Fix: while a web pulls you,
+   hands slide over surfaces (rig.webPulling → ghost hands, no floor friction).
+2. Pull was only an arm-yank impulse (speed target per yank, 0.3 s follow), never a held input; the
+   BattleGlide clip shows the hand held still while you are pulled steadily for ~2 s.
+3. Pull fought the swing: total rope tension shared with ropeMaxTension left a fast swing only 1/4 of the
+   pull (≈1 g, less than gravity), and the swing's extra gravity (×1.4) stayed on while pulling.
+4. Six places changed the rope length (auto-shorten, take-up slack, hold-reel, tension, grip reel, pull)
+   and 4 dead features (webTension, webHoldReel, swingAssist, release pop) were still in the code path.
+**Reference re-check (VIDEO 1 PUSH, 8 fps around 3.5–6.5 s and 25–29 s):** web shot, hand held out
+in front, the building grows slowly for ~1 s then fast: a steady pull from rest (≈25 m in ~2 s); at the
+wall it keeps going UP the wall to the web spot, then over the ledge. Same with two webs.
+**New design (src/physics/web.js, one stage = one job, every fixed step):**
+1. PULL — command 0..1 = max(Grip analog on the web hand, arm-yank). One force toward the rope's
+   anchor, `webPullAccel` 35 m/s² × command until closing at `webPullMaxSpeed` 18. Adds only; gravity
+   stays (plain ×1 while pulling). Rope strength first: pull gets `ropeTurnMaxDecel` − hold, ≥ half.
+   Two webs share one strength (pullShare). Zip (slow, or a web shot while not swinging): pivot → real
+   spot. Fast swing on a travel-line pivot: pulls along the swing rope (else it drags you into walls).
+2. ARRIVAL (zip) — closing speed ≤ v²=2·20·d (+2 m pop); into-wall brake only when in FRONT of the
+   web's surface (bug: a roof web braked your fall at 5 g while below the roof). Still holding at the
+   spot = held there by a velocity controller with the same force (bug: bobbed ±1 m forever).
+3. ROPE LENGTH — reel-in behind you (pulling: to minRopeLength; swinging: ≥ ropeTakeUpMinLength 5) +
+   swing-height auto-shorten; never shorter than turnMin (no whip).
+4. CONSTRAINT — unchanged from v15 (progressive catch, catch-keep, swing gravity once per step).
+Release = detach, velocity untouched. Grip on a web hand = pull (never wall-grab); Grip without a web =
+wall-hold as before. Removed config: webPullMultiplier/SpeedCap/SwingBlend, gripReel, reelSpeed/Accel,
+webTension*, webHoldReel*, swingAssist, releaseBoost/UpBoost, webAnchorAbove (+liftWebAnchor),
+ropeMaxTension, webTakeUpSlack. Renamed: webHoldReelStop → ropeTakeUpMinLength, webHoldReelMinAbove →
+ropeCarryMinAbove. New: webGripPull, webGripDeadzone, webYankPull, webYankFullSpeed.
+**Tests:** tests/pullScenarios.mjs (+ .test.js, 18 tests): attach on nearest face / no web into sky /
+spot never moves; pull standing with hands ON the floor (23 m → 0.5 m, wall at 1.0 s, spot 1.6 s,
+distance never rises, 3.6 g); falling; swinging (28 → 20 m in 1.2 s, speed 14 → 21); release mid-pull
+(Δv 0, flies 15 m); two webs; block in the way (never inside it); 3 m pull; 25 m/s pull; yank; 8/20/40/60 m
+× high/level/below (all reach the spot, ≤ 6.3 g); hold steady at spot; grip off; 72/90/120 fps; analog grip.
+s.wallTouch (any step of a frame) added so probes label wall bumps correctly. Swing scenarios unchanged
+vs v15 (normalSwing/highSpeed/hangStill/doubleWeb identical). 102 tests pass.
+**Known:** flying into a building that is in the way is a collision stop (17 m/s in the test); pulling
+while flying fast past a web uses the swing pivot, not the wall spot (by design, see above).
+
+## 2026-12-12 — v17: rope wraps round corners, web ribbon, web sounds, tension buzz
+Brief: "master implementation prompt", Spider-Man movement only (Gorilla locomotion untouched).
+- **Rope wrapping** (`src/physics/ropeWrap.js`, called in step.js before applyWeb): the web is anchor →
+  wrap corners → you. Only the last piece swings; `web.length` = free part, `web.wrapLen` = still part.
+  Wrap when the last piece passes through a building (corner = the box edge nearest the rope's sweep,
+  offset ropeWrapOffset outside), unwrap when the bend reverses and the line is clear. Up to
+  ropeMaxWraps (4; 0 = old behaviour). Pull goes toward the last corner (no zip/hold while wrapped).
+- **Rope slips over a wrapped corner** instead of whipping you round a tiny circle: while wrapped the
+  rope pulls at most max(ropeCatchDecel, ropeTurnMaxDecel) and pays out as you move out. First tries
+  (slack + reel-in, slip speed state) gave 15–242 g in the tetherball test; this one ≤ 6.5 g.
+  Unwrapped swings are byte-for-byte the v16 maths (chain bot 281 m, same g, all scenarios identical).
+- **Release boost** `webReleaseBoost` (m/s along travel, tight web, above webReleaseBoostMinSpeed): **0 = off**
+  (default; letting go is pure momentum, as in v16). The master prompt allows "a small launch boost".
+- **Reel speed** = `webPullMaxSpeed` (18 m/s), strength = `webPullAccel` (35); analog Grip scales it.
+- **Web look**: camera-facing ribbon (1.8–2.8 cm, a bit wider far away), whiter + thinner when tight,
+  follows every wrap corner. One draw call per web, no allocation per frame.
+- **Sound** (`src/audio.js`, WebAudio, no files): shoot thwip, attach thud, miss, release flick, rope hum
+  with tension (silent when just hanging), wind with speed. `audioVolume` 0.8. Starts on first press/VR.
+- **Haptics**: besides the pull buzz, the web hand buzzes with rope tension above hanging (~17 m/s²).
+- Tests: tests/wrap.test.js (7). npm test 109 pass. Not tested on a headset; sound not listened to.
+
+## 2026-12-12 — v18: bugs from the user's Quest video of v17 (24 s, frames studied at 4 fps)
+Seen in the video → cause found in the sim → fix:
+1. **0–6 s, webs on building corners / end faces, stuck and thrown around.** Pull to a web on a building's
+   END face overshot beside it, then whirled round the spot on a 2 m rope: 9 → 81 m/s, 1777 g.
+   Causes: (a) `ropeCatchKeep` counted the whole catch (`web.caught`) again every step → energy pump;
+   (b) the rope "wrapped" the edges right next to its own web spot; (c) the hold only engaged inside 1.5 m.
+   Fixes: catch-keep adds at most k² × the energy the rope removed THIS step (same total for one real
+   catch, can never create energy; off while pulling); no wrapping while zipping/holding or with < 
+   `ropeWrapMinFree` 4 m of free rope; hold also engages at your closest approach within 3.5 m when slower
+   than 8 m/s; a zip never reels in rope you're already flying back out into.
+2. **1–2 s, a web shot while standing lifted you ~8 m** under a hidden pivot in mid-air (the slow
+   "pivot out from the wall" + swing-height shortening). Brief: "stationary attachments do not
+   automatically pull the player". Now: shot while standing (grounded, < pivotTravelMinSpeed) = plain
+   rope to the real spot with `webGroundSlack` 0.3 m, no take-up while standing. Grip still zips you up.
+3. **13–15 s, one web on a side wall, drifting face-first into that wall.** A pendulum on a wall point
+   carries you into it when you swing at it at an angle (25° → crash in the sim). New `swingWallBrake` 12
+   m/s² (step.js `wallAssist`, raycast confirms that wall is really in front of you): only speed INTO it is
+   eased so you stop `swingWallMargin` 1.2 m off it and curve along it. 0 = pure physics.
+4. **22–23 s, let go at the bottom → dropped to the street.** `webReleaseBoost` 0 → 1.5 m/s (the brief's
+   "small launch boost", along travel, tight web only). 2.5 gave 5.6 g peaks in the chain bot, 1.5 none.
+- Gravity numbers unchanged (user asked for more gravity on 12-11; Gorilla jumps use the air gravity).
+  Tried: swing gravity also while pulling → pulls failed up walls, hold bobbed → reverted.
+- Results vs v17: chain bot 281 → 285 m, avg height 16 → 17, peak 3.6 g same; swingIntoWall impact 17.1 → 0;
+  flatAnchor 21.5 → 5.5 m/s; pulls within ±0.6 g. Tests: tests/video18.test.js (7). npm test 116 pass.
+- Chain bot: a body at y < 0.15 counts as a floor touch (a floor graze was labelled a rope jolt).
+- Not tested on a headset.
+
+## 2026-12-12 — v19: "pull me closer to the wall, don't let me be far" (user video GARVITY.mp4, 16 s)
+- Video 5–9 s: two webs on a wall, hanging slowly ~1.5–2 m OFF the wall. Causes:
+  (a) a web shot while slow (in the air) moved the swing pivot OUT from the wall to above you → you hung
+  in mid-air as far from the wall as you shot it from (sim: 3 m off, floating);
+  (b) v18 swingWallBrake stopped you swingWallMargin 1.2 m off the wall.
+- Fix: slow = rope to the real web spot (gravity swings you in to the wall). Wall assist now eases you
+  to a soft touch (`swingWallTouchSpeed` 1.5 m/s at `swingWallMargin` 0.4 m) when hanging/slow; swinging
+  FAST along the wall (> 8 m/s, blended from 3) still keeps `swingWallFastMargin` 1.2 m off it.
+  Fast swings (travel-line pivot) unchanged. Sim: hang from 3–5 m off → rest 0.3 m from the wall, impact 0.
+- "Make swing easier": aimAssistAngle 2.5 → 4° (webs catch more easily). Chain bot unchanged (285 m).
+- The touch stop shows as ~4 g in a single step in the sims (1.5 m/s body touch); impact 0.
+- Tests: 117 pass (new: hang-to-wall). movement.test side-wall test now passes your speed to attachWeb, like the game.
+- Not tested on a headset.
+
+## 2026-12-12 — v20: one real gravity + arm-back pull (user video checkk.mp4 + gravity requirements list)
+User's gravity list (keep): strong weighty gravity, always on when unsupported, accelerating falls, natural
+jump arc, momentum kept, gravity active on webs (rope tension + pendulum), pulls add force, release keeps
+momentum, hand boosts not double jumps, catch walls while falling, ONE unified simulation, no sudden gravity
+changes, everything configurable (gravity, air resistance, terminal velocity).
+- Before v20 gravity switched: ×1.0 rising, ×1.6 falling in the air, ×1.4 on a taut web, ×1.0 while
+  pulling → "sudden changes in gravity". Now ONE constant `gravity: -13.5` (≈1.4 g) every step, everywhere
+  (locomotion.js). fallGravityScale / swingGravityScale removed. Zip "pop" uses cfg.gravity (was 9.81).
+- `terminalVelocity: 22` sets the extra air resistance above maxSpeed (drag = gravity at 22 m/s); same
+  feel as before (old overspeedDrag 1.5 ≈ the same). overspeedDrag only used by configs without it.
+- Jumps kept the same: pushMultiplier 1.5 → 1.75, maxPushSpeed 10 → 11.7 (jump peaks 0.70/1.39/2.00 m for
+  2/3/4 m/s strokes vs 0.60/1.31/2.16 before; air time within 6%). Side effect: hand strokes give ~17%
+  more speed on the ground too.
+- Pull vs gravity: webPullAccel 35 → 39 so a pull beats the stronger gravity by the same margin as before.
+- Video 3–10 s and 20–27 s: hanging on a wall web, drawing the arm back did nothing. The yank only counted
+  hand motion AWAY FROM THE WEB; with the web high up the wall, "arm back toward me" is sideways to it.
+  New `webArmPull`: the web hand drawn back in toward the chest (or level back from out in front) also
+  pulls — only while the hand is out on the web's side (a hand coming forward again from behind you is
+  the arm resetting). Thresholds: webPullMinSpeed 1.0 → 0.8, webYankFullSpeed 1.5 → 1.0 (full at 1.8 m/s).
+  Sim: hanging at the wall, arm drawn back 0.4 m at 1.8 m/s → up 7 m.
+- One rope, one strength: a pull mid-swing now only gets `webSwingPullMinShare` 0.15 of the pull when the
+  rope is already holding you on a fast tight arc (was 0.5 → 7–9 g jolts in the swing bot); zips keep 0.5.
+- Results vs v19: swing bot 285 → 268 m (avg 20.5 → 19.4 m/s, 13 → 10 swings: heavier gravity in the air
+  and during pulls). 40 random swing styles: no jolts. Tests 117 pass.
+- flyIntoWall scenario (32 m/s into a wall, no web): hands now catch the wall (32 g one-frame stop) because
+  the fall there is under handGhostSpeed 9; that's the existing Gorilla wall catch, unchanged.
+- NOT done (asked the user): air steering (item 5) and mid-air hand boosts (item 7) — need the user's
+  idea of the gesture; nothing invented.
+- Not tested on a headset.
+
+## 2026-12-13 — v22: web THROW from the user's reference videos (v21 was deleted by the user → back to v20 first)
+Videos "copy movement 1/2/3.mp4" studied (2 fps whole clips, 6 fps at pulls): docs/VIDEO_ANALYSIS_copy_movement.md.
+User: "small pull back and then you will get forward to where the web was, you will not be connected".
+User answers: arrival depends on the spot · harder = faster · Grip does nothing on webs · both hands =
+one stronger throw to the middle · after a throw, re-press trigger for a new web · holding = swing unchanged.
+- zipThrow (config block "ZIP THROW"): pull-back ≥ zipYankMin 1.2 m/s (any hand height, v21 arm gate) →
+  measured 0.1 s (peak = strength; other hand may join) → web(s) detach → throw.
+- Throw = real projectile: zipSolve simulates the flight with the game's own integrateBody (gravity + drag)
+  and corrects the aim; the push is spread over ≤ 0.3 s at ≤ zipAccel 150 m/s² (≈11 g peak, no one-frame kick).
+- Spot rule (step.js zipTarget): roof, or roof edge ≤ 3 m above a wall spot → OVER (aim 1.8 m above edge,
+  arrive still rising → over onto the roof). Middle of wall → aim 0.6 m off, arrive near the top of the arc
+  (zipWallApexShare 0.8) + soft into-wall brake (zipWallBrake 40, touch 1.5 m/s), then hands can grab.
+- Reach ≈ 30 m: farther webs fall short because of the existing air resistance above maxSpeed 16
+  (terminal velocity 22). NOT changed — asked the user.
+- Old hold-Grip/yank pull kept in code behind webGripPull/webYankPull/webArmPull (false); its tests run in
+  tests/legacyPull.mjs mode. New tests: tests/zipThrow.test.js (9). 126 tests pass. Swing-only bot identical to v20.
+- Browser (desktop mode): Shift+G pull-back → web off, thrown to a wall 29 m away, arrived at the wall, stopped.
+- Not tested on a headset.
+
+## 2026-12-13 — v23: LOOK decides the pull-back; smoother throw; swing pump
+User: "If I'm pulling and not looking at the web it needs to pull me straight to keep the swing, and if I'm
+looking at the web it pulls me to the place. Make the pull smoother. The looking is important."
+Reviewed again: BattleGlide clip (12-10), VIDEO 1 PUSH / 2 STAYING STILL / 3 SWINGS, copy movement 1–3.
+Seen: looking UP at the web on a tall building → straight up to it (SWINGS 6–10 s, BattleGlide clip 6–11 s);
+looking down the street with the web at the side → swing on past the building (SWINGS 2–5.5 s, 12–18 s).
+Online: no source describes BattleGlide's pull/look controls (store pages only).
+- sim.headFwd (main.js: camera.getWorldDirection, VR + desktop). Pull-back (≥ zipYankMin, now 2.0 m/s —
+  a relaxed swinging arm reaches ~1.9 and was triggering) → doPullBack: web within zipLookAngle 30° of the
+  look = THROW (v22); else SWING PULL: web kept, push along velocity-minus-rope-part (or the level look way
+  when nearly still), sine-bump accel over swingPullTime 0.45 s, swingPullMin 5 (+2 per m/s, max 9; two
+  hands ×1.25). Peak ~5.3 g in the bot (rope included).
+- Throw smoother: zipAccel 150 → 90 with zipRampTime 0.15 soft start, zipPushTime 0.5; a harder pull-back
+  pushes up to ×2 harder (so harder still = sooner). zipSolve simulates the same ramp.
+- Roof-spot throws aim just over the NEAR roof edge (ray at roof height) — the smoother push clipped it.
+- Bot (4 styles avg): swing only 185 m · v23 swing+look-away pulls ~231 m, 17.2 m/s, peak 5.3 g, no
+  floor/wall · old v20 hold-pull 263 m. More pull doesn't help: the speed limit (drag above maxSpeed 16)
+  eats it — asked the user.
+- Tests: 130 pass (zipThrow.test.js +4: swing pull keeps web/adds speed/no pull toward web, smooth,
+  look-at = throw, chain bot). Browser: look away → web kept 10.7 → 19.6 m/s; look at web → thrown, web off.
+- Not tested on a headset.
+
+## 2026-12-13 — v24 removed (user: "delete the last version")
+Back to v23. v24 (smooth guided-curve throw, picture 1) is kept only as git tag `saved-v24`. Never reuse the number v24 (the headset may cache it); next publish = v25.
+
+## 2026-12-13 — v25: reference videos swing 1/2/3
+Observation log: docs/VIDEO_ANALYSIS_swing123.md. Found: every release added webReleaseBoost (1.4 m/s) in ONE frame = ~11 g spike. Fix: releaseWeb(web, vel, cfg, rig) hands it to the physics step, spread over webReleaseBoostTime 0.2 s (peak after release now ~1 g, distances unchanged). Respawn clears it. tests/release.test.js (+2). 132 tests pass. Not tested on a headset.
+
+
+## v26 (2026-12-13) — swing end "slows you down, doesn't bounce you up"; bug videos
+- Bug videos (BUGS, BUGS (2), BUGS (3); the 4th file com.oculus.browser-20261213-124933-0.mp4 was not in Downloads): (A) losing speed at the end of a swing / hand change, (B) swinging into a side wall and hanging there, ending at street level, (C) view inside walls.
+- Spider-Man videos (h_ToNJySgwE, WP2klYLxDtc, xpCVz45x5Pk VR, krQd75OXMik VR mod) — SEEN: release high at the end of the upswing → flung up and forward, rising above roofs; long fast arcs. Interpretation only, not measured: those games add lift at release.
+- MEASURED cause of (A): the soft speed limit maxSpeed 16 braked every swing at its fast bottom (energy lost even with no air drag). Fix: airMaxSpeed 20 in the air (ground running keeps 16; falls keep terminal 22 via the old limit on downward speed).
+- (A) end lift: webReleaseLift 4 m/s up when letting go of a TIGHT web while RISING and > 6 m/s, spread over 0.2 s like the boost. A config value the user asked for ("bouncing you up"), not physics — 0 turns it off.
+- Bot (80 random swing styles, no arm yanks): v25 → v26 speed 14.2 → 15.5 m/s, average height 14.8 → 17.5 m, street time 14.5 → 7.7 s, the same number of hard-bump runs (5, all from wall/floor hits that v25 has too). Hand-over-hand (new web before letting go) checked: no loss.
+- (B): a slow web on a side wall still swings you to the wall (v19 design: rope to the real spot). Verified: pushing off the wall with the hands (Gorilla) moves you ~3 m away. Not changed further — the user should report if it still feels stuck.
+- (C): headRadius 0.18 → 0.25. Not verified on the Quest.
+- Old hold-to-pull mode (tests/legacyPull.mjs) keeps v25 behaviour (airMaxSpeed 0, lift 0).
+
+
+## v27 (2026-12-13) — Quest video com.oculus.browser-20261213-131118-0.mp4
+- SEEN: 5–6.3 s wild flight between two buildings (view tilting, two webs); 6.5–10 s low along the street; 10.8–15 s pressed flat against the green side wall with the web on it, sliding down near the street; 15–17 s against a grey wall; then the menu.
+- REPRODUCED: moving along a street, a web on the side wall + a small arm pull-back (2.5 m/s) while looking at the web = THROW to the middle of the wall: you stop against it, the web lets go, you slide down to the street (bot: end y 2.0 m, pressed at the wall).
+- FIX 1: zipWallSwingSpeed 3 — moving along that wall (faster than 3 m/s, and more along it than toward it), a pull-back at a web in the MIDDLE of the wall is the swing pull (web kept). Throws over roof edges / onto roofs, at a wall ahead, and from standing still work as before.
+- FIX 2: the bot found a throw at a far web (60 m) asking for ~40 m/s at ~10 g for 0.5 s (zipMaxDeltaV 40 was the only limit). Now a throw never asks for more than zipSpeedMax 26 (×1.25 two hands) or your speed now. Bot with arm pull-backs: top speed 42 → 32 m/s, street time 21 → 17 s.
+- Not changed: the throw's push strength (zipAccel 90 ≈ 9 g) still makes hard bumps in the bot; pre-existing design.
+
+## v28 deleted (2026-12-13)
+User asked to delete v28 (SpidyVR-style rope2 rebuild) and go back to v27. Saved as git tag `saved-v28` (code, tests and its NOTES section). Next version number: v29.
+
+## v29 (2026-12-13) — Stage 0 of the approved BattleGlide plan: v27 protection (movement unchanged)
+Approved plan: v27 swinging = the foundation, never rewritten; new features are added NEXT to it, one
+stage at a time, each behind its own switch, each tested by the user on the Quest before the next stage.
+User decisions for later stages: A/X = swing jump (let go + powerful controllable launch from the swing's
+velocity/direction); Grip on a web hand = reel in toward the web spot. Approved: Stage 0 only.
+- `CONFIG.features` (empty now; each new feature adds a switch, OFF by default) + `CONFIG.v27Mode`.
+  Link `?mode=v27` = v27Mode = every feature off (permanent comparison mode). Physics asks
+  `featureOn(cfg, name)` (src/physics/features.js). Wrist HUD line 4 = mode ("v27 mode" / "v27 (no new yet)" / "new: …").
+- Speed ledger (debug, read-only): step.js measures how much each part changes the velocity (grav = gravity+air,
+  web = ropes, pull = pull-backs/throws, rel = release pushes, hit = body collisions, hand = Gorilla hands),
+  smoothed 0.25 s, shown in g on the wrist HUD (lines 6–7). It only copies numbers; `debugLedger: false` turns it off.
+- tests/v27baseline.test.js: FINGERPRINT — the swing bot must give EXACTLY v27's numbers (12 digits, recorded
+  from untouched v27, commit affecf6), default settings AND v27 mode with every feature on; ledger on/off
+  identical. A 0.001 gravity change trips it. Never "update" these numbers to make a change pass.
+  MINIMUM benchmarks (user: minimums, not targets): plain swing chain avg ≥ 16 m/s, height kept, no street.
+- Proof: src diff vs v27 = switches, HUD and read-only ledger only; fingerprint identical; 150 tests pass.
+- Bot numbers v27 vs v28 (why v28 felt worse; plain swing, no arm): v27 16.2 m/s, holds height; v28 9.3 m/s,
+  sank to the street. v28 had removed v27's helpers (swing-height shortening + rope carry, ropeCatchKeep,
+  travel-line pivot, release boost/lift, gravity 13.5) and its rope slipped at fast swing bottoms.
+
+## v30 (2026-12-13) — user's bug videos (16:34, 16:36) + answers to 20 questions; 4 feature switches ON
+Videos: web on a wall shot from a roof → swung INTO that wall and pinned there (both videos). User answers:
+swing 1A natural, 2A rise higher, 3A stiff web, 4A never brake, 5B ~30 m/s; pull 6B fly past, 7B HAND decides
+direction, 8A small help, 9A lifts from ground, 10B works differently (= user's text: pull back → closer, the web
+lets go, falls and fades); position 11 C+A, 12 more A, 13 A+B, 14B gentle curves, 15B touch the wall then push
+off; Gorilla = "the version we started work on the webs" = approved 12-10, commit 739b4c1.
+- `features` (each its own switch, all ON; `?mode=v27` = all off), values in `featureValues`:
+  - gorilla1210: no web involved (none on, no throw/pull, or landed / hand planted since) → the 12-10 settings
+    (gravity 9.81, push 1.5, max push 10, head 0.18, speed limit 32 + overspeedDrag 1.5, hands never ghost).
+    Webs keep v27 physics (13.5 …). step.js `webMode` / `bodyCfg`. tests/gorillaBot.mjs + gorilla1210.test.js:
+    trajectory hash recorded from the 12-10 code; new code = IDENTICAL (502 frames, max diff 0). v27 mode climbs
+    only 1.6 m in the same bot vs 5.8 m (v27 Gorilla really had changed: gravity, ghost hands).
+  - swingNatural: ropeStretch 0 (stiff), swingMinHeight 0 (no hidden shortening), swingWallBrake 0, airMaxSpeed 30.
+    Bot alone: 18.1 m/s no arms (v27 16.2), 26.9 with arm pulls (v27 20.0), height kept, peak 3.8 g.
+  - swingMiddle: travel-line pivot also when slow sideways but moving > middleMinSpeed 1.5 (falling / stepping off
+    a roof: the line = where you look); a web shot while standing becomes a swing rope when you leave the ground
+    moving (`groundShot`, re-pivot in step.js); wallPivotAssist 0.94 (gentle curve). Bot sweep with swingNatural:
+    assist ≤ 0.85 sinks to the street (side pull wastes height), 0.94 / 0.97 / 1 keep height ≥ 16 m/s. Roof test:
+    v27 swings ~10 m sideways to the wall (gap 1.2 m), new stays ~8 m off it.
+  - pullHand: pull-back (same detection, zipYankMin 2) → push OPPOSITE to the hand's motion at the pull's peak,
+    4 + 1.5/(m/s) up to 8 m/s (×1.25 two hands), sine-spread 0.2 s; web(s) let go and fall/fade (webs.js
+    showDrop, 0.7 s); speed kept. From the ground: at least 0.5 upward and the push carries your weight while it
+    acts (else gravity ate it: 8 cm hop) → ~0.3–0.4 m hop. Replaces the v23–v27 throw/swing pull while on.
+- Combined bot (all on): 18.2 / 17.2 m/s, height kept, ≤ 4 g (the old arm-pump bot doesn't fit pullHand: it
+  lets go). Older test files run in v27 mode (tests/v27mode.mjs); new: v30.test.js (8), gorilla1210.test.js (2).
+- Not done yet (approved for later): swing jump on A/X, Grip = reel. Not tested on the Quest by Claude.
+
+## v31 (2026-12-13) — user tested v30: "swing MUCH better, smooth glide"; 2 problems
+1. "The web stretches really far so I can't start the swing and keep going." Probe (roof 15 m, step off, web
+   45–74 m away): rope 52–74 m → you fell to the street (1.1–1.4 s on the floor) before it caught; same in v27.
+   Fix (swingNatural): `clampSwingLength` (web.js) — when the web is shot / a standing web becomes a swing, the
+   pivot moves along the rope toward you so the lowest point of the arc keeps the feet swingFloorClear 4 m above
+   the street (only if there is > 2 m of room). Rope = distance at that moment (taut, no snap); web still drawn to
+   where it sticks. Probe after: lowest 4.2 m, still swinging up at 7–8.5 m after 4 s. Near webs unchanged.
+2. "Pull not good: not pulling you, and when it does it's a really weak tiny move up. Not too strong, not too weak."
+   Probe (hanging / swinging, web 15 m up ahead): v30 pushed opposite the HAND only → a pull-back mostly pushed
+   you backward/sideways, web gone → you ended 1–5 m LOWER and FARTHER from the web; down-pulls at 2.2 m/s didn't
+   fire (zipYankMin 2). Fix (pullHand): direction = toward the web + 0.6 × opposite of hand motion (hand steers);
+   pullHandYankMin 1.6; strength 8 + 2.5/(m/s) up to 13 m/s, over 0.3 s, carrying your weight meanwhile.
+   Probe after: every pull fires at 2.2 m/s, 3–5.4 m closer to the web, 1–5 m higher. 1.2 m/s arm moves: nothing.
+- Tests: v30.test.js +4 (far web from roof, pull-down closer+up, slow arm = nothing, medium strength); 163 pass.
+- Checkpoint tag checkpoint-before-v31. Not tested on the Quest by Claude.
+
+## v32 (2026-12-13) — user tested v31 + BUGGGGGGG.mp4 ("happened a lot, really hard to get out")
+- Video: at street level (eye ~0.6 m above the floor), tight web to a side wall ahead, sliding along the street at
+  12–17 m/s, never lifting off, ending against the wall. Repro (street, 8 m/s, web 35 m up 30 m ahead): v31 on the
+  floor 4.85 s of 5; v27 lifted at once (its swingMinHeight auto-shorten — switched off by swingNatural in v30).
+  Fix (swingNatural): a TIGHT web dragging you along a floor (moving > swingLiftMinSpeed 1.5) shortens at
+  autoShortenSpeed (carrying you) until the arc bottom is swingFloorClear 4 m above that floor (`liftFloor`,
+  step.js), then stops. After: 0.03 s on the floor, rises 17–27 m, peak 4.7 g (= v27). Standing still: nothing.
+- "Web too long, hard to swing and start it": swingMaxLength 28 m in clampSwingLength (pivot 28 m along the rope,
+  web drawn to where it sticks). Bot sweep: 30/28 keep ≥ 16 m/s; 27 → 14.6, 25 → 15.0, 20 → 14.1 (slower).
+- "Pull TOO strong": pullHand 8 + 2.5/(m/s) ≤ 13 → 6 + 1.5/(m/s) ≤ 9.5. Probe: still fires every time from
+  2.2 m/s, 2–3.5 m closer to the web (v31 3–5.4).
+- Tests: v30.test.js +3 (street lift, standing = nothing, rope ≤ 28); 166 pass. Tag checkpoint-before-v32.
+
+## v33 (2026-12-13) — anotherone.mp4 + "pull stronger; web pulls too hard/instant and is too short"
+- Video ~13–18 s: hanging still high up beside a wall on a ~5 m web, couldn't swing out. First guess (v32 street
+  lift on a roof) did NOT reproduce (rope never tight walking toward the web). The 5 m = ropeTakeUpMinLength: rising
+  toward the web, the v27 rope reels itself in down to 5 m. Fix (swingNatural): ropeTakeUpMinLength 12. Bot: 5…12
+  give identical swings (bot ropes never go below 12), 15 changes them. Turning reel-in fully off: 14 m/s, lost
+  height — rejected. Test: rope shot at L never reels in below min(L, 12) (v27 mode: 5.0 m).
+- "Instant pull / too short": street lift slower (autoShortenSpeed 11 → 6 inside swingNatural; only the lift uses
+  it there) and never below 12 m of rope; swingMaxLength 28 → 32. Street lift still: 0.06 s on floor, up 13–17 m.
+- Pull stronger: 7.5 + 2/(m/s) ≤ 11.5 (v31 8/2.5/13 too strong, v32 6/1.5/9.5 too weak). Probe: 8.3–11.3 m/s.
+- 167 tests pass. Tag checkpoint-before-v33. Not tested on the Quest by Claude.
+
+## v34 (2026-12-13) — "same bug still happening" (anotherone.mp4 rewatched) + final movement asks
+- REAL cause (v33 guess, 5 m reel-in, was wrong): 13–18 s you hang in MID-AIR, high, ~10–15 m from the building
+  ahead, swaying, not moving toward it. The swing point was a hidden point in the air (rope fitted by
+  clampSwingLength to the space below / max length, or the travel-line pivot). Once the swing died you hung under
+  it forever. Probe (slow toward a building, web high on its face): v33 pivot 15 m in front of the wall, still
+  28 m from the wall after 8 s. Fix (swingNatural, step.js "pivot home"): swinging BACK against the way you were
+  going when the web took you (w.travel), or slower than pivotHomeSlow 2 m/s → the pivot slides to the real web spot
+  at pivotHomeSpeed 8 m/s, rope pays out (no yank). Now: you reach the building (≤ 2.2 m). First try used "moving
+  away from the web spot" → fired in normal side-wall swings (bot 11 g, lost height) — replaced by w.travel; bot
+  then identical to before.
+- Web longer & smoother: swingMaxLength 40 (32), swingFloorClear 3 (4), street lift 4.5 m/s (6), rope catch 30 (40).
+- Momentum: webReleaseBoost 2.25 (1.5), webReleaseLift 5 (4), spread 0.3 s (0.2). Bot sweep of boost × lift ×
+  catch (ropeCatchKeep had no effect): 17.5–21.9 m/s from 15–35 m (was 15.2–17.2), height kept, 4.0–4.6 g.
+- Pull: 8.5 + 2/(m/s) ≤ 12.5, direction + 0.45 up + 0.5 along where you look (level), 0.35 s; both hands × 1.45.
+- Tests +2 (mid-air hang, pull up/two hands); 169 pass. Tag checkpoint-before-v34. Not tested on the Quest by Claude.
+
+## v35 (2026-12-13) — video 21:16 (pressed into a building corner, stuck) + "pull: less delay"
+- Video: ~4–9 s pressed against a grey building's corner, web bent round it, view clipping the wall, then stuck.
+  Corner stress test (tests/cornerStress.mjs: 300 random swings beside a 20×20×60 m building): head never inside,
+  rope never through (all versions) — but ENDED STUCK AT A WALL: v27 21, v33 17, v34 74 runs. Cause = v34's pivot
+  slide on every backswing: it pulled you over to the wall and left you hanging there. Fix: pivotHomeBack false
+  (slide only when nearly stopped, < 2 m/s) → 23/300 (= v27); the mid-air hang (v34 bug) is still fixed. Also: no
+  slide while the rope is wrapped round a corner (nWraps > 0).
+- Pull delay: hand-start → pull 139 → 69 ms (pullHandPairWindow 0.04, was zipPairWindow 0.1); push front-loaded
+  (share 1 − (1 − u)², strongest at once) over 0.25 s (sine bump over 0.35 s): half the push at 142 ms (was 314).
+- Tests +2; 171 pass. Tag checkpoint-before-v35. Open: user says it "doesn't feel like Spider-Man" — asked what.
+
+## v36 (2026-12-14) — 23-min BattleGlide free-play video: wall climb with pulls (switch pullClimb)
+- Video notes: docs/VIDEO_ANALYSIS_freeplay.md (webs mostly short tugs: median 0.6 s; tower climbs by tug after
+  tug; pulls near a roof edge carry you over onto the roof). Map notes sent to the map session (not started).
+- Our pull at a web high on a wall never reached the roof (0/12, tests/climbCase.mjs) — you slid to the street.
+- New feature switch pullClimb (on): wall web, you ≤ 9 m from that wall → the pull is aimed to rise to the web
+  spot +1 m, or to clear a roof edge ≤ 6 m above the web by 1.2 m, drifting into the wall so you arrive as you
+  peak; only the missing speed is added, never more than the normal pull cap; once your feet clear the edge
+  (≤ 1.6 s, ≤ 2.5 m out from that wall) you step onto the roof at ≥ 3 m/s. Result: 3 two-hand tugs → roof 12/12
+  (before 4/12), 3 one-hand tugs 7/12 (before 0/12). Pulls away from walls unchanged (pull probe identical).
+- Tests +1 = 172 pass. Tag checkpoint-before-v36.
+
+## v37 (2026-12-14) — full watch of the free-play video: floor tugs skim (switch pullSkim)
+- Watched all 23 min at 1 frame/s (docs/VIDEO_ANALYSIS_freeplay.md, "Full watch"). Every move seen is already in
+  except: two-hand tugs at the FLOOR ahead from the air. Ours aimed flat or down (−0.11 from 8 m) → ground hit
+  (tests/floorTug.mjs). New switch pullSkim: a floor/roof web pulled in the air aims at least pullSkimUp 0.35 up
+  (ground pulls already use 0.5). Same strength. Result: 17→24, 20→27, 24→27.5 (still 2.9 m up), 28→36 m in 1.5 s.
+  Standing on a roof: unchanged. Tests +1 = 173 pass. Tag checkpoint-before-v37.
+
+## v38 (2026-12-14) — street start bug, sharp turns, arm-following pull (3 switches)
+- Bug video (com.oculus.browser-20261214-211828, 19 s, arena): low by the street with a web high up a wall,
+  drifting, no swing for a long time. Probe (lowstart, tests/v38cases.mjs `low`): below 3 m/s (pivotTravelMinSpeed)
+  a held web did NOTHING — 12 of 24 street starts stayed on the floor 4 s. New switch streetStart: low (feet <
+  swingFloorClear) and moving > 0.5 m/s but < 3 m/s → the v32 street lift + swing point over where you look.
+  Now 9–15 m up at 12–19 m/s. Standing still: still nothing (v18). Faster: untouched (bot 385 m / 27.9 m/s,
+  v37 387 / 28.1 — the first try moved fast low swings too: 235 m, fixed by the < 3 m/s limit).
+- Sharp turns (docs/VIDEO_ANALYSIS_freeplay.md "Sharp turns"): switch swingTurn — looking > swingTurnLook 30°
+  (full at 45°) off your travel toward the web's side, at a REAL corner (wall facing you, or a side wall ending
+  within swingTurnCorner 8 m past the spot), the swing point stays on the real web spot → you swing round it.
+  Corner probe 0/8 → 7/8 into the cross street; mid-street looking at the wall: identical to before.
+- Pull "unnatural": switch pullFollow — the push follows the arm (pullFollowGain 26 m/s² per m/s of hand speed
+  still pulling back, ≤ 98 m/s²), ends ~40 ms after the arm stops (max 0.45 s); never less than the v37 push (the
+  rest over ≥ 0.12 s, ≤ 70 m/s²). v37: a fixed 0.25 s push at ~10 g from the first frame whatever the arm did.
+  Climb pulls (pullClimb) keep their exact planned push. Peak ≤ 12 g (v37 up to 11.8).
+- "Laggy" checked: the user's recording has no dropped frames (steady 30 fps capture). Swing length not changed
+  (user-tuned v32–v34). Tests +3 = 176. Corner stress 25/300 = v37, climb probe = v37. Tag checkpoint-before-v38.
+
+## v39 (2026-12-15) — swing goes through, pull to the middle, smoother swing, sharper pull (3 new switches)
+- User: "the swing doesn't go through and just gets you back". Probe (tests/v39cases.mjs `hold`: 132 swings down the
+  arena street, web held 5 s): 102 of 132 carried you up the far side then dragged you BACK > 3 m. New switch
+  swingThrough: once a swing has gone under its swing point, is ≥ swingThroughPast 1.5 m ahead of it and no longer
+  carries you forward (< swingThroughSpeed 3 m/s), the web lets go (normal release: rising = bounce up; sound + buzz).
+  Now 0 of 132. Not for webs shot behind you, corner turns, wraps, pulls, zips. (The v34 pivot-home test now runs
+  with it off — this lets go of such a web instead.)
+- User: pull on the right wall with the right hand = "push me to the middle, forward, away from the right wall".
+  Switch pullMiddle: a pull at a SIDE-wall web while moving along that wall (> zipWallSwingSpeed 3 m/s, in the air)
+  pushes along the street + out from the wall: pullMiddleOut 0.7 right at the wall, fading to none at
+  pullMiddleDist 9 m (≈ mid-street); the up part stays the normal pull's. Before: toward the web = into the wall.
+  First try (fixed 0.55 out) threw the bot across the street into the other wall (89 m) — hence the fade.
+  Probe sidePull: from 3/6/8 m off the wall → ends 2.4/3.9/5 m off the middle line, +9 m/s forward (v38 +1.7,
+  drifting into the wall). Slow at the wall: pullClimb as before.
+- Sharper pull (all pulls): pullHandTime 0.25 → 0.2, pullFollowGain 26 → 34, pullFollowStop 0.04 → 0.03.
+  Pull probe: ends 40–60 ms sooner, 12.5 m/s instead of 10.5–11.7, peak ≤ 12 g.
+- Smoother swing/camera, switch swingEase: the rope's take-up straight into the swing circle bent the path from 0 to
+  ~4 g in ONE frame (kink in the camera). Over the last swingEaseAngle 10° of the approach the velocity is turned
+  toward the swing (speed kept exactly, only the part the rope will really carry). Ramp now ~0.25 s.
+- Checks: 180 tests. Bot (30 starts): 311 m / 23.4 m/s vs 268 / 20.4 with the 3 switches off, same height.
+  Long-street bot (yanks) 406 m / 29.3 m/s (v38 385 / 27.9). Corner stress stuck 15/300 (v38 25). Climb probe = v38.
+  The "start 35 m" bot height test averaged over 5 start speeds (a single run's path swung ±3 m by chance; v38 28.9,
+  v39 28.7, bar 28.5). The v36 climb test's "before" uses the v38 pull timing. Tag checkpoint-before-v39.
+
+## Player model (branch claude/player-model-e4fb05, built on v39 — NOT on main; user: connect only after movement is done)
+- assets/monkey.glb = user's monkey (monkey_vr_package.zip), texture re-encoded 2333² PNG → 2048² JPEG (3.5 → 1.5 MB). Rigid parts, no skin.
+- src/render/playerModel.js: body under the eyes, yaw follows look; head cut off in first person (playerHeadCut);
+  arms = 2-bone IK (src/render/armIK.js, tested) shoulder→elbow→wrist, hand exactly on the controller grip pose,
+  arms stretch up to playerArmStretch so they never detach; hand skinned at load (wrist/fingers/index/thumb):
+  Grip = fist, Trigger = index. Controller models hidden. Switch: CONFIG.playerModel or ?hands=old.
+- Open: shirt spider looks like the Spider-Man logo (brief forbids) — ask user; hand angle on the real Quest
+  grip pose unverified (playerHandPitch); 8 draw calls, ~24k tris.

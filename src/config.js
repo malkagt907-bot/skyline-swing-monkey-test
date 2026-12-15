@@ -1,0 +1,278 @@
+// ALL tunable numbers live here. Say "make X stronger" → change one value below.
+// Units: meters, seconds, m/s, m/s².
+
+export const CONFIG = {
+  // --- Stage switches (v29+, approved plan) ---
+  // v27 is the foundation and is never rewritten. Every NEW movement feature gets its own switch in
+  // `features` (OFF until the user approves it on the Quest). v27Mode = true — or the link ?mode=v27 —
+  // turns EVERY feature off, so the game moves exactly like v27 (permanent comparison mode).
+  // Physics code asks featureOn(cfg, 'name') (src/physics/features.js), never reads these directly.
+  v27Mode: false,
+  // v30 (user's answers 2026-12-13): each switch is one feature; true = on in the game. The numbers each
+  // feature uses are in featureValues below (they replace the v27 value only while that feature is on).
+  features: {
+    gorilla1210: true,   // Gorilla hands EXACTLY as approved on 12-10 whenever no web is involved (gravity 9.81, push 1.5,
+                         //   max push 10, head 0.18, speed limit 32, hands always solid). Webs keep the v27 physics.
+    swingNatural: true,  // natural pendulum: stiff web (no stretch, no bouncing), no hidden rope shortening, no wall brake,
+                         //   air speed limit 30 m/s (was 20). Release push + lift kept ("go up higher" at the end).
+    swingMiddle: true,   // swing line kept toward the middle of the street at any speed (also when falling / stepping off
+                         //   a roof); gentle curves on side webs; hanging still = rope to the real spot (closer to the wall)
+    pullHand: true,      // pull-back = a SMALL push the way your hand pulls (opposite to the hand's motion), the web lets
+                         //   go and falls away, you keep your speed (fly past). Works from the ground too (lifts you).
+    pullSkim: true,      // v37 (free-play video): a pull at webs on the FLOOR ahead while in the air skims you forward and up a
+                         //   little (it aimed flat or down into the ground before)
+    streetStart: true,   // v38 (bug video): low in the street and moving even slowly, a web held high on a wall lifts you into a
+                         //   swing along the street (before: below 3 m/s nothing happened, you stayed on the floor)
+    swingTurn: true,     // v38 (user's sharp turns, free-play video 9:19): LOOK where you want to turn and web that side = the
+                         //   swing goes round the real web spot (a sharp turn); looking ahead = the straight street swing as before
+    pullFollow: true,    // v38 (user: pull feels unnatural): the pull follows your real arm — starts as you pull, lasts while you
+                         //   pull, a longer/stronger haul carries you farther (never less than the normal pull)
+    swingThrough: true,  // v39 (user: the swing doesn't go through, it takes you back): once a swing has gone under its swing
+                         //   point and stops carrying you forward on the far side, the web lets go (it never drags you back)
+    pullMiddle: true,    // v39 (user): pulling at a web on the side wall while swinging along it pushes you FORWARD and away from that
+                         //   wall toward the middle of the street (before: toward the web = into the wall)
+    swingEase: true,     // v39 (user: smoother swing / camera): the swing's curve builds up over the last moment of the rope taking
+                         //   you in, instead of snapping from straight to a full turn in one frame (speed unchanged)
+    pullClimb: true,     // v36 (BattleGlide free-play video): a pull at a web high on a WALL near you carries you up the wall
+                         //   to the web spot, and over the roof edge onto the roof when it is just above (repeat = climb)
+  },
+  featureValues: {
+    gorilla1210: { gravity: -9.81, maxSpeed: 32, overspeedDrag: 1.5, terminalVelocity: 0, airMaxSpeed: 0,
+      headRadius: 0.18, pushMultiplier: 1.5, maxPushSpeed: 10, handGhostSpeed: 0 },
+    swingNatural: { ropeStretch: 0, swingMinHeight: 0, swingWallBrake: 0, airMaxSpeed: 30,
+      swingFloorClear: 3,                // v34: 4 → 3 — longer ropes that still clear the street                // (also: a web dragging you along the floor lifts you until the arc bottom is this high — v32)
+      swingLiftMinSpeed: 1.5,
+      swingMaxLength: 40,                // v34: 32 → 40 ("too short, bouncing me up"); bot speed same                // m — longest swing rope (a farther web swings from a point this far along it; drawn to
+                                         //   where it sticks). v32 28 → v33 32 (user: "now it's too short"); bot: ≥ 28 keeps ≥ 16 m/s
+      ropeTakeUpMinLength: 12,           // v33: m — rising toward the web the rope reels in no tighter than this (v27 5: bug video,
+                                         //   reeled to ~5 m beside a wall, hung there stuck). Bot: identical swings for 5…12
+      autoShortenSpeed: 4.5,             // v34: 6 → 4.5 (street lift: "you see really fast you get up")
+      pivotHomeSpeed: 8,                 // v34: m/s — a hidden swing point slides to the real web spot when you swing back…
+      pivotHomeSlow: 2,
+      pivotHomeBack: false,              // v35: NOT on every backswing (v34) — that pulled you to the wall and left you stuck there
+                                         //   (corner stress test: stuck at a wall 74/300 runs; slow-only 23, v27 21)
+      ropeCatchDecel: 30,                // v34: softer rope catch (40) — smoother
+      webReleaseBoost: 2.25,             // v34: letting go of a tight web adds this along your travel (1.5) — "easier to get faster"
+      webReleaseLift: 5,                 // v34: …and this up when you let go rising (4). Bot sweep (boost × lift × catch): 2.25/5/30 =
+                                         //   17.5–21.9 m/s from 15–35 m (was 15.2–17.2), height kept, 4.0–4.6 g; faster combos jolted more
+      webReleaseBoostTime: 0.3 },        // v34: spread over 0.3 s (0.2) — smoother                //   …or move slower than this (m/s): no more hanging stuck in mid-air             // v33: m/s — the street lift (only user of it while swingMinHeight is 0) was 11 = "instant pull"          // v32: m/s along the floor before a tight web lifts you (standing still = nothing)              // v31: m — a web too long for the space below you is shortened WHEN SHOT (or when you
+                                         //   step off the roof), so the bottom of the swing stays this high above the street (feet)
+    swingMiddle: { wallPivotAssist: 0.94, // the swing pivot moves 94 % of the way over your line (6 % pull to the web side = gentle curve; bot: < 0.9 loses height to the street)
+      middleMinSpeed: 1.5 },             // m/s: moving (any direction) faster than this = keep the line; slower = hanging still
+    pullMiddle: { pullMiddleOut: 0.7,    // v39: push direction = along the street + up to this much out from the web's wall…
+      pullMiddleDist: 9,                 // m: …full right at the wall, less as you get farther, none from this far (≈ mid-street)
+      pullMiddleUp: 0.3 },               // …the up part is the normal pull's (toward the high web), at least this much
+    swingEase: { swingEaseAngle: 10 },  // v39: degrees — the last part of the approach where the swing's turn ramps in
+    swingThrough: { swingThroughSpeed: 3,   // v39: m/s — past the swing point, forward speed below this = the swing is over, the web lets go
+      swingThroughPast: 1.5 },           // m: …only once you are at least this far ahead of the swing point (went through the bottom)
+    streetStart: { streetStartMinSpeed: 0.5,   // v38: m/s — moving faster than this low in the street = a high web lifts you
+      streetStartAbove: 2 },             // v38: …when the web is at least this much higher than the swing's lowest point
+    swingTurn: { swingTurnLook: 30,    // v38: degrees — looking more than this off your travel (toward the web's side) starts a turn…
+      swingTurnRamp: 15,                 // …and by this many degrees more the swing point is fully the real web spot (45° = full turn)
+      swingTurnCorner: 8 },              // m: a side-wall web turns you only if that wall ends within this far past the spot (a corner)               // …and by this many degrees more the swing point is fully the real web spot (60° = full turn)
+    pullFollow: { pullFollowGain: 34,  // v39 sharper (v38 26): m/s² of push per 1 m/s the hand still moves back (a 0.4 m haul ≈ 10 m/s)
+      pullFollowMaxAccel: 98,            // m/s²: never harder than this (10 g; two hands × pullHandTwoScale)
+      pullFollowStopSpeed: 0.6,          // m/s: the arm slower than this along the pull = stopped…
+      pullFollowStop: 0.03,              // v39 (0.04) …for this long (s) = the haul is over
+      pullFollowMaxTime: 0.45,           // s: never longer than this
+      pullFollowTail: 0.12,              // s: if the haul gave less than the normal pull, the rest comes over at least this long…
+      pullFollowTailAccel: 70 },         // …and never faster than this m/s² at its start (≈ 7 g, the old pull's level)            // s: if the haul gave less than the normal pull, the rest comes over this long
+    pullHand: { pullHandYankMin: 1.6,    // v31: m/s — a pull-back of the web hand at least this fast counts (was 2: down-pulls often didn't)
+      pullHandMin: 8.5,                  // m/s: push from the smallest pull-back (v30 4, v31 8 too strong, v32 6, v33 7.5 too weak)
+      pullHandPerYank: 2,                // m/s more per 1 m/s faster pull-back (v31 2.5, v32 1.5)
+      pullHandMax: 12.5,                 // m/s: most from one hand (v31 13, v32 9.5, v33 11.5)
+      pullHandTwoScale: 1.45,            // v34: both hands pulled back together = this × (strong, not double)
+      pullHandUp: 0.45,                  // v34: direction gets this much extra UP…
+      pullHandFwd: 0.5,                  //   …and this much along where you look (level): "more up and far"
+      pullHandTime: 0.2,                 // v39 sharper (0.25) s: the push lasts this long; it carries your weight meanwhile (v34 0.35)
+      pullHandFront: true,               // v35: full push at once, fading smoothly (was a sine bump: slow start = "delay")
+      pullHandPairWindow: 0.04,
+      pullSkimUp: 0.35,                  // v37 pullSkim: the push aims at least this much up (0.5 = 30°) — ground pulls use 0.5
+      pullClimbReach: 9,                 // v36 pullClimb: m — works when you are this close to the web's wall
+      pullClimbRoofSearch: 6,            //   m — a roof edge this far above the web spot is climbed over
+      pullClimbClear: 1.2,               //   m — clear the roof edge by this much (feet)
+      pullClimbAbove: 1,                 //   m — no roof near: rise to this much above the web spot (chest)
+      pullClimbStandOff: 0.6,            //   m — arrive this far from the wall
+      pullClimbOverTime: 1.6,            //   s — how long after the pull you may still go over the edge
+      pullClimbOverSpeed: 3,             //   m/s — onto the roof once your feet clear the edge          // v35: s — wait for the other hand to join (two-hand pull) (zipPairWindow 0.1)
+      pullHandHandShare: 0.6,            // v31: direction = toward the web + this × the way your hand pulls (your hand steers it)
+      pullHandGroundUp: 0.5,             // on the ground the push goes at least this much upward (lifts you)
+      pullDropTime: 0.7 },               // s: the let-go web falls and fades over this long
+  },
+  debugLedger: true,       // wrist HUD: which part of the movement changed your speed (read-only, changes nothing)
+
+  // --- Physics driver ---
+  physicsHz: 120,          // fixed physics step rate, independent of render rate
+  maxSubstepsPerFrame: 6,  // safety: never run more than this many steps per rendered frame
+
+  // --- Player / spawn ---
+  spawn: { x: 0, y: 0, z: 3 },   // rig origin = your real-world floor
+  playerEyeHeight: 0.62,         // tests + typical result of the VR measurement below
+  bodyHeightRatio: 0.40,         // VR: game eye height = real standing eye height × this. 0.46 = relaxed hands just touch the floor; lower = shorter, hands reach deeper
+  minEyeHeight: 0.45,            // m: never shorter than this
+  autoBodyHeight: true,          // false = use your real height (you have to crouch to touch the floor)
+  desktopEyeHeight: 0.62,        // desktop debug only (same short body as VR)
+
+  // --- Hands ---
+  handRadius: 0.05,              // hand collider sphere radius (Gorilla Tag uses 0.05)
+  handVelocitySmoothingFrames: 3,// average of last N physics samples (kills tracking jitter)
+  handVelocityCap: 10,           // m/s; any faster is treated as a tracking glitch and clamped
+
+  // --- Gravity / body ---
+  // ONE gravity, always on, the same everywhere (running, jumping, falling, swinging, pulling) — v20.
+  // (Before v20 it switched: ×1.0 going up, ×1.6 falling, ×1.4 on a web, ×1.0 pulling.)
+  gravity: -13.5,          // m/s² (≈ 1.4 × Earth): strong and weighty. MAIN "gravity strength" knob
+  airDrag: 0.04,           // per second, always on: light air resistance
+  maxSpeed: 16,            // m/s: above this, air resistance grows fast (soft, never a hard clamp)...
+  airMaxSpeed: 20,         // m/s: v26 — in the AIR (swinging, flying after a release) the soft limit is this instead (falls still top out at terminalVelocity)
+  terminalVelocity: 22,    // m/s: ...so that a long fall tops out at this speed (sets that extra drag)
+  groundFriction: 5,       // per second, horizontal slow-down while feet are on the ground
+  headRadius: 0.25,        // head collider (keeps you out of walls; v26: 0.18 → 0.25, faces were ending up inside walls)
+  feetRadius: 0.25,        // feet collider (stands on floor / roofs)
+  fallRespawnY: -10,       // below this → respawn
+
+  // --- Gorilla hand-push locomotion ---
+  pushMultiplier: 1.75,    // launch speed = hand speed × this. Main "jump power" knob (v20: 1.5 → 1.75 = same jump height under the stronger gravity)
+  maxPushSpeed: 11.7,      // cap on speed you can get from hands alone (v20: 10 → 11.7, same highest jump)
+  pushMinSpeed: 0.3,       // m/s: slower hand movement while touching = you just hold still (Gorilla Tag 'velocityLimit')
+  catchSurfaces: true,     // true = a gentle touch catches walls (no bump-off). false = exactly like the original GT code
+  surfaceStick: 0.01,      // m: a touching hand stays stuck until pulled this far off the surface (higher = stickier walls)
+  wallPushOffSpeed: 0.8,   // m/s: pushing off a wall slower than this keeps you on it; faster = wall jump
+  handSlip: 0.03,          // slide while BOTH hands touch (GT defaultSlideFactor)
+  handSlipOneHand: 0.001,  // slide with one hand / first sweep (GT: 0.001). 0 = glue, 1 = ice
+  maxArmLength: 1.5,       // m: hands can't reach further than this from your head
+  unStickDistance: 1.0,    // m: a stuck hand pulled this far from where it's stuck lets go
+  handCastPrecision: 0.995,// GT 'precision': sweeps use a slightly smaller sphere so sliding along a surface doesn't scrape
+  handTeleportDistance: 0.6, // m: a hand jumping further than this in one frame is a tracking glitch → ignored
+  gripHold: true,          // Grip (no web on that hand) = grab and stick to walls/ledges, even pulling away from them
+  handGhostSpeed: 9,       // m/s: faster than this, hands brush past walls (no dead stop at swing speed). 0 = off
+  webHandGhostSpeed: 2.5, // m/s: on a tight web and moving faster than this, hands slide past walls too (zip up the wall)
+  gripReach: 0.08,         // m: Grip grabs a surface this close to your hand (no need to touch exactly)
+
+  // --- Webs --- (physics: src/physics/web.js; decisions: NOTES.md "Web rebuild")
+  webMaxRange: 70,
+  aimAssistAngle: 4,       // degrees: forgiving cone if the ray narrowly misses (v19: 2.5 → 4, easier to hit a web)
+  // Pull (hold Grip on a web hand, or yank the web hand back): one force toward the web spot.
+  webPullAccel: 39,        // m/s² (~4 g): how hard a full pull accelerates you toward the web. MAIN "pull power" knob (v20: 35 → 39 so a pull beats the stronger gravity by the same margin)
+  webPullMinShare: 0.5,    // a pull to the web spot (zip) always gets at least this part of webPullAccel...
+  webSwingPullMinShare: 0.15, // ...a pull mid-swing only this, when the rope is already holding you on a fast, tight arc
+                           //   (one rope, one strength: the swing comes first, so a pull never stacks into a 7–8 g jolt — v20)
+  webPullMaxSpeed: 18,     // m/s: REEL SPEED — a pull stops adding speed once you close on the web this fast
+                           //   (the rope reels in behind you as you go; a half-squeezed Grip pulls half as hard)
+  // ZIP THROW (v21, user's reference videos + answers): a small pull-back of the web hand throws you
+  // toward the web spot and the web lets go (you fly free). Harder = faster. Grip does nothing on webs.
+  zipThrow: true,          // on/off
+  zipYankMin: 2.0,         // m/s: pull the web hand back at least this fast = a pull-back (v23: 1.2 → 2; a relaxed swinging arm reaches ~1.9)
+  zipArmDelay: 0.12,       // s: after a web sticks, ignore the arm this long (the shooting gesture is not a pull-back)
+  zipSpeedMin: 13,         // m/s: throw speed for the smallest pull-back. MAIN "throw power" knob
+  zipSpeedPerYank: 5,      // m/s more throw per 1 m/s more pull-back speed (harder = faster)
+  zipSpeedMax: 26,         // m/s: fastest throw from one hand
+  zipTwoWebScale: 1.25,    // both hands pulled back together: one throw to the middle, this much faster
+  zipPairWindow: 0.1,      // s: a pull-back is measured this long (its peak = strength); the other hand may join (two-web throw)
+  zipMinTime: 0.25,        // s: shortest flight (a very close web doesn't give an instant jolt)
+  zipMaxTime: 2.2,         // s: longest planned flight. With the game's air resistance a throw reaches ~30 m; farther webs fall short
+  zipMaxDeltaV: 40,        // m/s: most a single throw can change your velocity (very far webs fall short)
+  zipAccel: 90,            // m/s² (~9 g): the throw's push builds at most this fast (v23: 150 → 90, smoother; a harder pull-back up to ×2)...
+  zipRampTime: 0.15,       // s: ...growing from 0 to that over this long (soft start, no kick)...
+  zipPushTime: 0.5,        // s: ...within this long after the throw starts (v23: 0.3 → 0.5)
+  // LOOK decides what a pull-back does (v23): looking at the web = the throw above; looking away =
+  // a smooth push along your swing, web kept ("pull me straight to keep the swing").
+  zipWallSwingSpeed: 3,    // m/s: v27 (same as pivotTravelMinSpeed = "moving") — moving faster than this along a wall, a pull-back at a web in the MIDDLE of that wall is a swing pull (web kept), not a throw that pins you to the wall (0 = off)
+  zipLookAngle: 30,        // degrees: the web this close to where you look = "looking at the web"
+  swingPull: true,         // on/off (off = every pull-back is a throw)
+  swingPullMin: 5,         // m/s: speed a small pull-back adds along your swing. MAIN "swing pull" knob
+  swingPullPerYank: 2,     // m/s more per 1 m/s faster pull-back (harder = more)
+  swingPullMax: 9,         // m/s: most one hand adds (two hands: × zipTwoWebScale)
+  swingPullTime: 0.45,     // s: spread over this long (smooth sine-shaped push: 0 → peak → 0)
+  swingPullMinDirSpeed: 2, // m/s: slower than this (hanging still): the push goes the way you look instead
+  zipEdgeHeight: 3,        // m: roof edge this close above the web spot = fly up and OVER onto the roof
+  zipOverClear: 1.8,       // m: how far above the edge (or roof spot) the throw aims your chest
+  zipWallStandoff: 0.6,    // m: middle-of-wall throw aims your chest this far off the wall...
+  zipWallApexShare: 0.8,   // ...arriving near the top of its arc (1 = exactly at the top, a dead stop; less = still rising)
+  zipWallBrake: 40,        // m/s²: ...and slows you into that wall at most this hard...
+  zipWallTouchSpeed: 1.5,  // m/s: ...to touch it this gently (then grab it with your hands)
+  zipArriveExtra: 0.6,     // s: the soft wall arrival stays on this long after the planned flight time
+  zipHandGhostTime: 0.3,   // s: right after a throw, hands touching the floor/walls don't stop you
+  webGripPull: false,      // hold Grip on a hand with a web = pull (analog: harder squeeze = stronger)
+  webGripDeadzone: 0.15,   // grip below this does nothing
+  webYankPull: false,      // yanking the web hand back also pulls (BattleGlide style)
+  webArmPull: false,       // ...also drawing the arm back in toward your body (rope hauled in), whatever way the web lies
+  webPullMinSpeed: 0.8,    // m/s: hand moving back slower than this is not a yank (normal arm moves don't pull)
+  webYankFullSpeed: 1.0,   // m/s above webPullMinSpeed = full-strength pull
+  webPullFollow: 0.3,      // s: a yank keeps pulling this long after the arm stops
+  webPullAngleCos: 0.4,    // a yank within ~65° of 'straight away from the web' counts at (almost) full arm speed
+  webZipMaxSpeed: 6,       // m/s: slower than this when you start pulling = zip to the web spot; faster = pull along your swing
+  webArriveDecel: 20,      // m/s²: closing on the web spot, you brake this smoothly over the last metres (no slam)
+  webArriveDist: 0.5,      // m: ...and come to rest about this far from where the web sticks
+  webZipOvershoot: 2,      // m: you arrive fast enough to coast this far PAST the web spot (pop over a ledge), no more
+  // Rope / swing
+  minRopeLength: 1.5,
+  pivotTravelMinSpeed: 3,  // m/s: moving faster than this → the swing pivot lines up over your line of travel
+  wallPivotAssist: 1,      // 0 = pure physics (swing into the wall), 1 = pivot directly above your line
+  swingMinHeight: 5,       // m: rope auto-shortens so the lowest point of a swing stays this far above the floor
+  autoShortenSpeed: 11,    // m/s: how fast that auto-shortening happens
+  swingMaxShorten: 0.1,    // 0..1: for LOW webs, the auto-shortening never takes more than this part of the rope
+  swingHighAnchor: 12,     // m above the street: webs at least this high are "real swings" (full lift off the floor)
+  ropeTakeUpMinLength: 5,  // m: swinging (not pulling), the rope follows you in no tighter than this
+  ropeCarryMinAbove: 8,    // m: a rope shortening only carries your speed for webs at least this far above your chest
+  ropeCatchDecel: 40,      // m/s²: hardest a web may catch you (~5 g); a bigger catch is spread over a few frames
+  ropeTurnMaxDecel: 60,    // m/s²: the rope never gets so short that holding + turning you takes more than this (~6 g)
+  ropeStretch: 1.5,        // m: how far the web may stretch while soaking up a hard catch
+  ropeStretchReturn: 4,    // m/s: how fast that stretch goes away afterwards (smooth, no jump)
+  ropeCatchKeep: 0.6,      // 0..1: when the rope snaps tight, this much of your fall/run speed turns into swing speed
+  webReleaseBoost: 1.5,    // m/s added along your travel when you let go of a TIGHT web (the brief's "small launch boost"; 0 = pure momentum)
+  webReleaseBoostTime: 0.2,   // s: v25 — the boost (and v26 lift) is spread over this long (no one-frame pop)
+  webReleaseLift: 4,       // m/s UP added when you let go of a tight web while rising (end of a swing = bounce up; v26, Spider-Man videos)
+  webReleaseBoostMinSpeed: 6, // m/s: no boost below this speed (letting go while hanging still does nothing)
+  swingWallBrake: 12,      // m/s²: swinging at the wall your web is on, speed INTO it is eased off so you curve along it (0 = off)
+  swingWallMargin: 0.4,    // m: ...the braking ends this far from that wall (chest to wall)
+  swingWallTouchSpeed: 1.5, // m/s: ...where you touch it this gently; then gravity holds you against it
+  swingWallFastMargin: 1.2, // m: swinging FAST along that wall (> 8 m/s) you stay this far off it instead
+  webGroundSlack: 0.3,     // m of slack in a web shot while standing on the ground (it never tugs you while you stand)
+  ropeMaxWraps: 4,         // corners a web can bend round (0 = rope passes through buildings, old behaviour)
+  ropeWrapOffset: 0.05,    // m: the rope sits this far outside a building edge it wraps round
+  ropeWrapBodyGap: 0.35,   // m: buildings closer than this to your chest don't wrap the rope (that's a body collision)
+  ropeWrapMinFree: 4,      // m: a free rope shorter than this never wraps (you're at the web spot, not swinging round a corner)
+  webSag: 0.35,            // visual sag when slack
+  chestOffset: 0.4,        // rope attaches this far below the head
+
+  // --- Rendering / performance ---
+  framebufferScale: 0.9,   // 0.8–1.0; lower = faster, blurrier (applied when entering VR)
+  foveation: 1,            // 0..1 fixed foveated rendering strength
+  antialias: true,
+  fogNear: 25,
+  fogFar: 110,
+  skyTop: 0x2b3a67,        // sunset gradient: top
+  skyHorizon: 0xffb27a,    // sunset gradient: horizon
+  sunColor: 0xffd2a1,
+  sunIntensity: 2.2,
+  ambientIntensity: 1.6,
+
+  // --- Test arena (Milestone 1/2) ---
+  arenaSize: 960,          // floor is arenaSize × arenaSize meters (centered on the origin)
+
+  // --- Desktop debug mode ---
+  desktopMoveSpeed: 5,     // WASD fly speed
+  desktopMouseSensitivity: 0.0022,
+  desktopHandReachSpeed: 1.5, // how fast F/V push the fake hands down/up
+
+  // --- HUD / feedback ---
+  hudVisibleByDefault: true,
+  hudUpdateHz: 4,
+  hapticsStrength: 1.0,
+  audioVolume: 0.8,        // web sounds + wind, 0 = silent
+  tapCooldown: 0.12,       // s: min time between hand-tap pulses per hand (no buzzing while scraping)    // 0..1 multiplier on every pulse
+
+  // --- Player model (the monkey, assets/monkey.glb; render only, never physics) ---
+  playerModel: true,       // false (or ?hands=old in the link) = the old wireframe-ball hands
+  playerModelScale: 0.8,   // size of the monkey (1 = as made, ~1.4 m incl. head; 0.8 fits the short gorilla body, eye ~0.62 m)
+  playerHeadCut: 0.62,     // m (model height): head above this is hidden in first person so it never blocks your view
+  playerBodyDrop: 0,       // m: move the body down (+) / up (-) under your eyes
+  playerBodyTurn: 10,      // how fast the body turns to where you look (higher = snappier)
+  playerArmStretch: 1.6,   // arms may stretch up to this × their length to reach your hands (gorilla arms)
+  playerHandPitch: 0,      // radians: tilt the monkey hands on the controllers if they look bent on the Quest
+};
+
+// ?mode=v27 in the link = pure v27 movement (every new feature off). Permanent; see v27Mode above.
+if (typeof location !== 'undefined' && /[?&]mode=v27(?![\w-])/.test(location.search || '')) CONFIG.v27Mode = true;
+if (typeof location !== 'undefined' && /[?&]hands=old(?![\w-])/.test(location.search || '')) CONFIG.playerModel = false;
